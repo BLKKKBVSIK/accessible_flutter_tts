@@ -7,7 +7,9 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   let iosAudioCategoryOptionsKey = "iosAudioCategoryOptionsKey"
   let iosAudioModeKey = "iosAudioModeKey"
 
-  let synthesizer = AVSpeechSynthesizer()
+  var synthesizer = AVSpeechSynthesizer()
+  // Synthesizer stopped while paused, kept until it reports the end of its utterance.
+  var stoppedSynthesizer: AVSpeechSynthesizer? = nil
   var rate: Float = AVSpeechUtteranceDefaultSpeechRate
   var volume: Float = 1.0
   var pitch: Float = 1.0
@@ -15,7 +17,11 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   var awaitSpeakCompletion: Bool = false
   var awaitSynthCompletion: Bool = false
   var autoStopSharedSession: Bool = true
-  var speakResult: FlutterResult? = nil
+  // Calls to speak waiting for the end of their own utterance. iOS reports the end of a stopped
+  // utterance after stop has returned, when the next one may already be waiting.
+  var speakResults: [AVSpeechUtterance: FlutterResult] = [:]
+  // Utterance being read or paused.
+  var currentUtterance: AVSpeechUtterance? = nil
   var synthResult: FlutterResult? = nil
   // Phrase handed to VoiceOver, until VoiceOver says it has finished reading it.
   var pendingAnnouncement: String? = nil
@@ -147,10 +153,12 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   }
 
   private func speak(text: String, result: @escaping FlutterResult) {
-    if (self.synthesizer.isPaused) {
+    if self.synthesizer.isPaused, let pausedUtterance = self.currentUtterance {
       if (self.synthesizer.continueSpeaking()) {
         if self.awaitSpeakCompletion {
-          self.speakResult = result
+          // This call now waits for the end of the paused utterance, instead of the previous one.
+          self.completeSpeak(pausedUtterance, success: false)
+          self.speakResults[pausedUtterance] = result
         } else {
           result(1)
         }
@@ -174,12 +182,12 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
       utterance.volume = self.volume
       utterance.pitchMultiplier = self.pitch
 
-      self.synthesizer.speak(utterance)
       if self.awaitSpeakCompletion {
-        self.speakResult = result
+        self.speakResults[utterance] = result
       } else {
         result(1)
       }
+      self.synthesizer.speak(utterance)
     }
   }
 
@@ -383,7 +391,23 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   }
 
   private func stop() {
+    let wasPaused = self.synthesizer.isPaused
     self.synthesizer.stopSpeaking(at: AVSpeechBoundary.immediate)
+    // Once stopped while paused, a synthesizer never finishes its next utterance: use a new one.
+    if wasPaused {
+      self.stoppedSynthesizer = self.synthesizer
+      self.synthesizer = AVSpeechSynthesizer()
+      self.synthesizer.delegate = self
+    }
+    self.currentUtterance = nil
+    // Answer now, as on Android: iOS doesn't always report the end of the queued utterances.
+    let results = self.speakResults.values
+    self.speakResults = [:]
+    results.forEach { $0(0) }
+  }
+
+  private func completeSpeak(_ utterance: AVSpeechUtterance, success: Bool) {
+    self.speakResults.removeValue(forKey: utterance)?(success ? 1 : 0)
   }
 
   private func getLanguages(result: FlutterResult) {
@@ -512,10 +536,8 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
         print(error)
       }
     }
-    if self.awaitSpeakCompletion && self.speakResult != nil {
-        self.speakResult!(1)
-        self.speakResult = nil
-    }
+    if self.currentUtterance === utterance { self.currentUtterance = nil }
+    self.completeSpeak(utterance, success: true)
     if self.awaitSynthCompletion && self.synthResult != nil {
       self.synthResult!(1)
       self.synthResult = nil
@@ -524,6 +546,7 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    self.currentUtterance = utterance
     self.channel.invokeMethod("speak.onStart", arguments: nil)
   }
 
@@ -536,6 +559,8 @@ public class AccessibleFlutterTtsPlugin: NSObject, FlutterPlugin, AVSpeechSynthe
   }
 
   public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    if self.currentUtterance === utterance { self.currentUtterance = nil }
+    self.completeSpeak(utterance, success: false)
     self.channel.invokeMethod("speak.onCancel", arguments: nil)
   }
 

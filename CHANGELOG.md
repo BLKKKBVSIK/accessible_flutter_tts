@@ -1,5 +1,16 @@
 # ChangeLog
 
+## 1.0.1
+
+### Fixes
+
+- **iOS:** with `awaitSpeakCompletion(true)`, each `speak` call now returns at the end of its own
+  text. Calling `stop` then `speak` could end the new call at once and leave the first one waiting
+  forever, and so could two texts in a row.
+- **iOS:** a `speak` call interrupted by `stop` returns `0`, as on Android.
+- **iOS:** `speak` works normally after `pause` then `stop`. It could resume the stopped text, or
+  never return.
+
 ## 1.0.0
 
 First release on pub.dev, based on flutter_tts 4.2.5 and including every change of
